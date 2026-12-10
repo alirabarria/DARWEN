@@ -31,7 +31,7 @@ class Darwen:
                 max_comb_crossover=200, photo_flag=False, single_planet_flag=False, curiosity_factor=1,
                 max_curious_ids=3, always_deterministic=True, n_before_wheel=2,
                 extended_range_flag=False, add_per_delta=5, change_imp_molecs_flag=False,
-                reacs_dict={}, specs_lines=[], specs_from_file={}, compensate=1.5):
+                reacs_dict={}, specs_lines=[], specs_from_file={}, compensate=1.5,freckll_backend=None):
         
         """
         Initializes the Darwen class, which is designed to optimize chemical reaction schemes using a genetic algorithm.
@@ -124,6 +124,8 @@ class Darwen:
                       
                      }
         self._hide_output = hide_output
+        self.freckll_backend = freckll_backend   #freckll
+                    
         if hide_output:
             output_file = (Path('1D_PAC') / Path(f'output_{date.today()}.txt')).resolve()
             # Ensure the parent directory exists
@@ -181,7 +183,25 @@ class Darwen:
         
         assert len(self.params['templates']) == len(self.params['full_dirs'])
 
-        for dir_ in self.params['full_dirs']:
+#---------------FRECKLL-------------- : Ideal files for convergence
+        if self.freckll_backend is not None:
+            print('FRECKLL: generation of ideals data from the complete network...', 
+                  file=self._out_file)
+            if self._hide_output:
+                self._out_file.flush()
+            for planet in self.params['planets']:
+                ideal_df = self.freckll_backend.compute_ideal_df(planet)
+                self._ideal_dfs.append(ideal_df)
+                print(f'  → Idéal FRECKLL généré pour {planet} : {ideal_df.shape}',
+                      file=self._out_file)
+                if self._hide_output:
+                    self._out_file.flush()
+            # Templates are useless without PAC
+            self._templates = [[] for _ in self.params['planets']]
+        else:
+#---------------------------------------------------------------
+            
+            for dir_ in self.params['full_dirs']:
             ideal_df, cons_err, _err = out_to_dfs(dir_=dir_, error_purposes=True)
             if cons_err:
                 print('Are you sure the loss directory is ideal?', file=self._out_file)
@@ -193,7 +213,24 @@ class Darwen:
 
         
         if search_init == '' and len(initial_reacs)==0:
-            self.initial_scheme = self.get_initial_scheme(initial_scheme_dir, 
+
+#------------------FRECKLL-------------------  : Initial scheme : downloaded file (here h5.) or random one creation         
+            if self.freckll_backend is not None and self.freckll_backend.initial_vmr_cache:
+                print('FRECKLL: chargement of initial scheme from solution .h5...', file=self._out_file)
+                if self._hide_output:
+                    self._out_file.flush()
+                self.initial_scheme = self._initial_scheme_from_h5()
+                self.initial_loss = self.initial_scheme.loss
+            elif self.freckll_backend is not None:
+                print('FRECKLL: search of best random initial scheme...', file=self._out_file)
+                if self._hide_output:
+                    self._out_file.flush()
+                self.initial_scheme = self._random_initial_scheme(n_random=10)
+                self.initial_loss = self.initial_scheme.loss
+            else:
+#-----------------------------------------
+                
+                self.initial_scheme = self.get_initial_scheme(initial_scheme_dir, 
                                                         path='', get_loss=get_initial_loss)
             if get_initial_loss:
                 self.initial_loss = self.initial_scheme.loss
@@ -232,6 +269,8 @@ class Darwen:
                  if self._hide_output: self._out_file.flush()
 
         return
+
+#----------------------------------------------------------
     
     def construct_ids_df(self, loss_threshold=7, all_mols_threshold=0, verbose=True, planet_filter=[]):
         if not self.params['silent']:
@@ -277,7 +316,7 @@ class Darwen:
             print ('Failed to build ids df for planets:', planet_filter, file=self._out_file)
         if self._hide_output: self._out_file.flush()
 
-                
+#----------------------------------------------------------------------                
     
     def _handle_dir(self, direc, abs = False):
         direc = Path(direc) if not isinstance(direc, Path) else direc
@@ -288,6 +327,7 @@ class Darwen:
         direc.mkdir(parents=True, exist_ok=True)
         return direc
 
+#----------------------------------------------------------------------    
 
     def clean_dir(self, directory='', str_to_remove=['pop', 'output_pop']):
         
@@ -309,7 +349,9 @@ class Darwen:
                     item.unlink()  # Removes a file
                 elif item.is_dir():
                     shutil.rmtree(item)  # Removes a directory and all its contents
-                    
+
+#------------------------------------------------------------------------------    
+    
     def print_loss(self, scheme, round_=6, print_rel_all = True, shout=False):
 
         if self.params['silent'] and not shout:
@@ -366,6 +408,8 @@ class Darwen:
             print ("Couldn`t print", file=self._out_file)
             if self._hide_output: self._out_file.flush()
         return
+
+#-----------------------------------------------------------------------------
     
     def schemes_heatmap(self, loss_thresholds = [.5, 1, 2], apply_context=True, n_pops=13, init_str='',
                         planets=[], fname='genes.pdf', filter_by_save=False, use_real_losses=False,
@@ -481,7 +525,9 @@ class Darwen:
             exc_type, exc_obj, exc_tb = sys.exc_info()
             fname = os.path.split(exc_tb.tb_frame.f_code.co_filename)[1]
             print(exc_type, fname, exc_tb.tb_lineno, file=self._out_file)
-            
+
+#----------------------------------------------------------------------------
+    
     def best_schemes_hist(self, scheme_list, figsize=(13,7), merge_fn=np.max, min_len=30, max_len=55, big_loss_def=1e5, 
                           fname='1D_PAC/best_hist_', 
                     plot_threshold=-1, colors=['coral', 'gray', 'darkgreen', 'green']):
@@ -532,9 +578,78 @@ class Darwen:
             plt.show()
         fig.savefig(fname+str(date.today())+'.png')
         return best_per_mol
-        
 
+    # ---------------------FRECKLL------------------------------
+
+    def _initial_scheme_from_h5(self):
+        """
+        Construit le schéma initial à partir de la solution .h5 chargée
+        dans freckll_backend. Utilise toutes les réactions du réseau maître
+        compatibles avec les espèces présentes dans la solution .h5.
+        """
+        molecs_in_h5 = np.array(self.freckll_backend.initial_vmr_cache["species"])
+    
+        # Garder uniquement les molécules présentes dans all_molecs DARWEN
+        valid_molecs = np.array([m for m in molecs_in_h5 if m in self.all_molecs])
+    
+        if len(valid_molecs) == 0:
+            raise RuntimeError(
+                "Aucune molécule commune entre le .h5 et all_molecs DARWEN. "
+                "Vérifiez que le réseau FRECKLL correspond au réseau DARWEN."
+            )
+    
+        # Trouver toutes les réactions compatibles avec ces molécules
+        initial_reacs = self._get_reacs_pool([], valid_molecs, force_total_pool=True)
+    
+        if len(initial_reacs) == 0:
+            raise RuntimeError(
+                "Aucune réaction trouvée pour les molécules du .h5. "
+                "Vérifiez reacs_df."
+            )
+    
+        initial_molecs = self._molecs_from_ids(initial_reacs)
+    
+        print(
+            f'  → Schéma initial .h5 : {len(initial_molecs)} molecs, '
+            f'{len(initial_reacs)} réactions.',
+            file=self._out_file
+        )
+        if self._hide_output:
+            self._out_file.flush()
+    
+        scheme = Scheme(
+            initial_reacs, initial_molecs, self.master_df,
+            scheme_id=0, out_path=self.temp_path,
+            planets=self.params['planets'],
+            len_reacs=self.params['len_reacs'],
+            search_first=False,
+            schemes_path=self.schemes_path,
+            reacs_dict=self._reacs_dict,
+            specs_lines=self.params['specs_lines'],
+            specs_from_file=self.params['specs_from_file']
+        )
+
+        # Forcer fname_key avant get_loss()
+        scheme._fname_key = 'home'
+    
+        molecs_to_measure = self.imp_molecs if self.measure_only_imp else []
+        scheme.get_loss(
+            self._ideal_dfs,
+            big_loss_def=self.params['big_loss_def'],
+            weight_by=self.params['weight_by'],
+            imp_molecs=molecs_to_measure,
+            mode=self.params['fitness_metric'],
+            merge_fn=self.params['weight_fn'],
+            weight_factor=self.params['weight'],
+            path=self.temp_path,
+            abs_threshold=self.params['abs_threshold'],
+            freckll_backend=self.freckll_backend
+        )
+    
+        return scheme
         
+    # -----------------------------------------------------
+    
     def get_initial_scheme(self, dir_to_check, path='', get_loss=False, error_verbose=False):
         ids_file = list_archives(path+dir_to_check, format='.int')
         if len(ids_file)>0:
@@ -550,7 +665,11 @@ class Darwen:
                                 schemes_path=self.schemes_path, parent_key='big_bang', planets=self.params['planets'],
                                 reacs_dict = self._reacs_dict, specs_lines=self.params['specs_lines'],
                                         specs_from_file=self.params['specs_from_file'])
-                                
+
+#------------------FRECKLL-----------------       
+        initial_scheme._fname_key = 'home'          
+#------------------------------------------
+
         if get_loss:
             
             init_str = dir_to_check.split('/')[1]
@@ -574,13 +693,16 @@ class Darwen:
         
         return initial_scheme
 
+#--------------------------------------------------------------------------    
         
     def _molecs_from_ids(self, reacs_array):
         molecs_to_return = np.array([])
         for j in reacs_array:
             molecs_to_return = np.append(molecs_to_return, self.reacs_df.at[int(j), 'molecs'])
         return np.unique(molecs_to_return)
-        
+
+#--------------------------------------------------------------------------
+    
     def _crossover(self, n_times=1, pop_str='cpop', max_comb=100, search_schemes_first=False):
         """
         Performs crossover operations on the best schemes to generate new schemes by combining features
@@ -632,7 +754,7 @@ class Darwen:
                         else:
                             loss_there = False
 
-                        if not loss_there:
+                        if not loss_there and self.freckll_backend is None:  #freckll
                             new_scheme._write_scheme(write_ids=False, check_dir=True, init_str=pop_str, imp_mols_flag=self.measure_only_imp,
                                                    templates=self._templates)
                             self._run_counter+=1
@@ -641,7 +763,8 @@ class Darwen:
             if c > max_comb:
                 break
         return new_schemes, c
-    
+
+#----------------------------------------------------------------------------    
     
     def _get_reacs_pool(self, reacs_array, molec_array, force_total_pool=False):
         if force_total_pool:
@@ -656,7 +779,7 @@ class Darwen:
                         reacs_pool.append(j)
             return reacs_pool
     
-        
+#----------------------------------------------------------------------------        
         
     def _add_reacs(self, reacs_array, molec_array, reacs_pool, mutation_int=10, add_seed=0,
                     smart_threshold=1e5, curious_pool_ratio=.25, max_ids_per_reac=2, mode='random',
@@ -703,6 +826,8 @@ class Darwen:
             return reacs_array, molec_array, curiosity
         else:
             return reacs_array, molec_array
+
+#----------------------------------------------------------------------------
     
     def _mutate_mols(self, reacs_array, molec_array, ensure_uniqueness=False, boost=False, boost_factor=0.5):
 
@@ -776,7 +901,7 @@ class Darwen:
             
             
 
-
+#---------------------------------------------------------------------------
         
         
     def mendel(self, reacs_array, molec_array, mutate_mols=True, n_population=10, mutation_rate=0, kill_rate=0, 
@@ -839,6 +964,11 @@ class Darwen:
         
         mutation_ints = []
         killing_ints = []
+
+#----------------FRECKLL------------------------        
+        base_parent_key = parent_key
+#-----------------------------------------------
+        
         for i in range(n_population):      
             if mutate_mols:
                 reacs_array, molec_array = self._mutate_mols(reacs_array, molec_array, boost=False, 
@@ -964,7 +1094,7 @@ class Darwen:
             if self._hide_output: self._out_file.flush()
         return schemes
 
-    
+#---------------------------------------------------------------------------    
     
     def _write_schemes(self, reset_init=True, opt_id='', init_str='opt', write_all_best=True, loss_threshold=1.0):
         """
@@ -1016,7 +1146,9 @@ class Darwen:
         
         
         self._cwrite+=1
-        
+
+#--------------------------------------------------------------------------
+    
     def _run_pac(self, pop_str, silent=False, max_processes=6, command='./',
                  force_path=False): #command='sh '
         if force_path and command == './':
@@ -1025,7 +1157,7 @@ class Darwen:
                 hide_output=self._hide_output, out_path=self.temp_path, out_file=self._out_file)
     
             
-
+#---------------------------------------------------------------------------
         
 
     #Main program:
@@ -1229,6 +1361,17 @@ class Darwen:
             self.optimate_schemes.append(self.best_schemes[0])
                 
             self.old_losses = self.best_loss
+
+# ---- Cleaning cache FRECKLL ----            
+            if self.freckll_backend is not None:
+                keys_to_keep = set(s._fname_key for s in self.best_schemes)
+                keys_to_keep.update(s._fname_key for s in self.old_schemes)
+                self.freckll_backend.vmr_cache = {
+                    k: v for k, v in self.freckll_backend.vmr_cache.items()
+                    if k in keys_to_keep
+                }
+#--------------------------------------------
+
             self.old_schemes = self.best_schemes
             
             if iteration%n_print_loss_detail==0 and iteration > 0:
