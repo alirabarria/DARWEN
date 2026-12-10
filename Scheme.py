@@ -32,6 +32,12 @@ class Scheme:
         self._len_genes=len_reacs
         self.genes = self.ids_to_genes(self.ids)
         self.molecs = np.sort(np.unique(molecs))
+
+#--------------------------Freckll : .resolve() convert object Path to absolute path for Linux
+        self._out_path = Path(out_path).resolve()
+        self._schemes_path = Path(schemes_path).resolve()
+#---------------------------------------------------------------
+        
         self.loss, self._fname_key, self._found, self._found_data, self._loss_type = None, '', False, [], ''
         self._scheme_id, self._pop_str, self._out_path, self._planets = scheme_id, pop_str, out_path, planets
         self._len_ids_pool, self._schemes_path, self._search_first = len_ids_pool, schemes_path, search_first
@@ -44,15 +50,21 @@ class Scheme:
         if search_first:
             self._found, self._found_path = self.search_scheme(self._schemes_path, master_df, change_fname_key=change_fname_key)
 
+#-------------------------------------------------------------------------
+    
     def ids_to_genes(self, reacs_array):
         chromosome = np.zeros((self._len_genes), dtype=bool)
         inds = np.array(reacs_array).astype(int)
         chromosome[inds] = True
         return chromosome
+
+#--------------------------------------------------------------------------
     
     def genes_to_ids(self):
         self.ids = np.where(self.genes)[0]
 
+#-------------------------------------------------------------------------
+    
     def self_mutate(self, mutation_prob=.01):
         len_genes = self._len_genes
         ids_to_change = np.random.randint(0, len_genes, size=int(len_genes*mutation_prob))
@@ -60,6 +72,8 @@ class Scheme:
         self.genes[ids_to_change] = [not aux for aux in genes_to_change]
         self.genes_to_ids()
 
+#-------------------------------------------------------------------------
+    
     def search_scheme(self, directory, master_df, change_fname_key=True):
         """
         Searches for an existing scheme within a specified directory, comparing against a master DataFrame that contains metadata for all existing schemes.
@@ -110,6 +124,7 @@ class Scheme:
  
         return self._found, path_to_scheme
         
+#--------------------------------------------------------------------------
     
     def save_scheme(self, master_df, out_path='', templates=[], imp_mols_flag=False, save_threshold=3,
                    weights=[], single_planet_flag=False, photo_flag=False, merge_fn=np.max, force_save=False,
@@ -173,7 +188,7 @@ class Scheme:
         else:
             return master_df
             
-    
+#-------------------------------------------------------------------------    
         
     def _write_scheme(self, write_ids=False, check_dir=True, init_str='', imp_mols_flag=False, out_path='', templates=[], 
                       change_spec_file=True):
@@ -203,6 +218,20 @@ class Scheme:
         if not self._search_first or not self._found:
             self._fname_key=init_str+'_'+str(self._scheme_id)
 
+
+# ----------FRECKLL----------------------------------------------
+        freckll_mode = (not templates) or (not any(templates))
+        
+        if freckll_mode:
+            # Assign fname_key even in FRECKLL mode
+            if not self._search_first or not self._found:
+                self._fname_key = init_str + '_' + str(self._scheme_id)
+            if write_ids:
+                ids_path = out_path / Path(self._fname_key + '.int')
+                np.savetxt(ids_path, self.ids, fmt='%d')
+            return   
+#----------------------------------------------------------------
+        
         for id_planet in range(len(self._planets)):
             planet_flag = self._planets[id_planet]
             fname = self._fname_key
@@ -230,12 +259,12 @@ class Scheme:
                                 imp_mols_flag=imp_mols_flag, reacs_dict=reacs_dict, specs_lines=self._specs_lines,
                                 specs_from_file=self._specs_from_file)
 
-
+#-------------------------------------------------------------------------
                 
     def get_loss(self, ideal_dfs_array, big_loss_def=1e5, weight_by='molecs', imp_molecs=[], 
                  mode='max_percent', merge_fn=np.mean, weight_factor=[1e-3, 1e6], path='',
                 abs_threshold=1e5, major_threshold=1e-20, curiosity=0, force_run=False,
-                error_verbose=False, ideal_dirs=[], insert_dirs=[]):
+                error_verbose=False, ideal_dirs=[], insert_dirs=[],freckll_backend=None):
         """
         Calculates the loss of the scheme by comparing it against ideal datasets. The loss calculation can be adjusted by various parameters to focus on specific molecules, use different metrics, and apply weighting.
 
@@ -300,6 +329,15 @@ class Scheme:
                     inserted_dir = insert_dirs[ideal_i]
                     df_to_test, cons_err, _err = out_to_dfs(dir_= inserted_dir, error_purposes=True, return_only_mols=False)
                     aux_dfs.append(df_to_test)
+                    
+#---------------Freckll--------------------------------------       
+                elif freckll_backend is not None:
+                    planet = self._planets[ideal_i]
+                    df_to_test = freckll_backend.run_scheme(self, planet)
+                    cons_err = False
+                    _err = None
+#-----------------------------------------------------------
+                
                 else:
                     df_to_test, cons_err, _err = out_to_dfs(dir_=path, error_purposes=True, file_key=self._fname_key+'_'+self._planets[ideal_i]+'_out', 
                                                   return_only_mols=True)
